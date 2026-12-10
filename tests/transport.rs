@@ -1,6 +1,6 @@
 use commkit::{ByteTransfer, Bytes, Duration, Instant, MessageBuffer, Transport, TxStatus};
-use commkit_can::{CanFrame, CanId, Dlc};
-use commkit_iso_15765_2::{
+use commkit_link_can::{CanFrame, CanId, Dlc};
+use commkit_tp_iso_15765_2::{
     BufferedIsoTpTransport, IsoTpConfig, IsoTpError, IsoTpState, IsoTpTransport,
 };
 fn at(t: u64) -> Instant {

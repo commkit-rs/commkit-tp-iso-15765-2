@@ -3,7 +3,7 @@ use crate::{CanMode, IsoTpConfig, IsoTpError, IsoTpState};
 use commkit::{
     Bytes, Duration, Instant, MessageBuffer, PendingPacket, Transport, TxStatus, TxToken,
 };
-use commkit_can::{CanFrame, MAX_DATA_LEN};
+use commkit_link_can::{CanFrame, MAX_DATA_LEN};
 
 /// Allocation-free convenience type. Use BufferedIsoTpTransport::with_buffers to
 /// borrow independently allocated (including static) TX and RX messages.

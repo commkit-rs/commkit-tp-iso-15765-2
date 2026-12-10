@@ -1,6 +1,6 @@
 use crate::IsoTpError;
 use commkit::Duration;
-use commkit_can::{CanId, Dlc};
+use commkit_link_can::{CanId, Dlc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CanMode {
