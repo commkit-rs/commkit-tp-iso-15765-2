@@ -1,428 +1,568 @@
-use commkit::{ByteTransfer, Direction, Duration, Instant, Transport};
-use commkit_can::{CanFrame, CanId, MAX_DATA_LEN};
-
-use crate::config::IsoTpConfig;
-use crate::error::IsoTpError;
-use crate::message::IsoTpMessage;
 use crate::pci::{self, FlowStatus, Pci};
-use crate::state::IsoTpState;
+use crate::{CanMode, IsoTpConfig, IsoTpError, IsoTpState};
+use commkit::{
+    Bytes, Duration, Instant, MessageBuffer, PendingPacket, Transport, TxStatus, TxToken,
+};
+use commkit_can::{CanFrame, MAX_DATA_LEN};
 
-const PLACEHOLDER_ID: CanId = CanId::Standard(0);
+/// Allocation-free convenience type. Use BufferedIsoTpTransport::with_buffers to
+/// borrow independently allocated (including static) TX and RX messages.
+pub type IsoTpTransport<const TX: usize, const RX: usize> =
+    BufferedIsoTpTransport<Bytes<TX>, Bytes<RX>>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Timer {
-    Stopped,
-    Arming,
-    Running(Instant),
+/// Sticky notifications, drained explicitly with take_events.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct IsoTpEvents {
+    pub rx_replaced: bool,
+    pub tx_aborted: bool,
+    pub rx_overflow: bool,
+    /// More than one unconsumed error occurred; take_error retains the first.
+    pub errors_lost: bool,
 }
 
-/// An ISO 15765-2 (ISO-TP) transport for a single logical connection.
-pub struct IsoTpTransport<const TX_CAP: usize, const RX_CAP: usize> {
-    ///  Behavior for the ISO-TP transport layer
-    pub config: IsoTpConfig,
+#[derive(Clone, Copy)]
+enum PacketKind {
+    Single,
+    First,
+    Consecutive,
+    Control(FlowStatus),
+}
+#[derive(Clone, Copy)]
+struct Prepared {
+    output: PendingPacket<CanFrame>,
+    kind: PacketKind,
+    count: usize,
+    deadline: Instant,
+}
 
-    ///  Fired when any message is received
-    pub on_message_received: Option<fn(&[u8])>,
-
-    ///  Fired whenever any error or unexpected condition is encountered
-    pub on_error: Option<fn(IsoTpError)>,
-
-    /// Fired whenever a valid packet is sent or received so the caller can run a watchdog and reset() on inactivity
-    pub on_activity: Option<fn()>,
-
+/// Single logical connection. Valid SF/FF replaces existing work, notifying the
+/// caller. TX/RX storage is retained in place; no second full-message RX allocation.
+pub struct BufferedIsoTpTransport<TX: MessageBuffer, RX: MessageBuffer> {
+    config: IsoTpConfig,
+    tx: TX,
+    rx: RX,
     state: IsoTpState,
-
-    tx_buf: [u8; TX_CAP],
-    tx_len: usize,
+    tx_status: TxStatus<IsoTpError>,
     tx_sent: usize,
-    tx_next_seq: u8,
-
-    /// Frames left to send before the next flow-control frame is required. `None` = unlimited.
-    tx_block_remaining: Option<u16>,
-
-    /// Separation time from the partner's last flow-control frame, in microseconds.
+    tx_seq: u8,
+    tx_block: Option<u8>,
     tx_st_min: Duration,
-
-    rx_buf: [u8; RX_CAP],
-    rx_len: usize,
-    rx_received: usize,
-    rx_next_seq: u8,
-    rx_block_remaining: Option<u8>,
-    pending_rx: Option<IsoTpMessage<RX_CAP>>,
-
-    pending_control: Option<CanFrame>,
-
-    timer: Timer,
+    tx_waits: u8,
+    next_tx_at: Option<Instant>,
+    rx_total: usize,
+    rx_seq: u8,
+    rx_block: Option<u8>,
+    rx_dl: usize,
+    rx_ready: bool,
+    rx_waiting_fc: bool,
+    control: Option<FlowStatus>,
+    prepared: Option<Prepared>,
+    next_token: u64,
+    protocol_deadline: Option<Instant>,
+    error: Option<IsoTpError>,
+    events: IsoTpEvents,
 }
 
-impl<const TX_CAP: usize, const RX_CAP: usize> IsoTpTransport<TX_CAP, RX_CAP> {
-    pub fn new(config: IsoTpConfig) -> Self {
-        Self {
-            config,
-            on_message_received: None,
-            on_error: None,
-            on_activity: None,
-            state: IsoTpState::Idle,
-            tx_buf: [0; TX_CAP],
-            tx_len: 0,
-            tx_sent: 0,
-            tx_next_seq: 0,
-            tx_block_remaining: None,
-            tx_st_min: Duration::from_ticks(0),
-            rx_buf: [0; RX_CAP],
-            rx_len: 0,
-            rx_received: 0,
-            rx_next_seq: 0,
-            rx_block_remaining: None,
-            pending_rx: None,
-            pending_control: None,
-            timer: Timer::Stopped,
-        }
-    }
-
-    /// Resets live protocol state. Keeps `config` and the registered callbacks.
-    pub fn reset(&mut self) {
-        self.state = IsoTpState::Idle;
-        self.tx_len = 0;
-        self.tx_sent = 0;
-        self.tx_next_seq = 0;
-        self.tx_block_remaining = None;
-        self.tx_st_min = Duration::from_ticks(0);
-        self.rx_len = 0;
-        self.rx_received = 0;
-        self.rx_next_seq = 0;
-        self.rx_block_remaining = None;
-        self.pending_rx = None;
-        self.pending_control = None;
-        self.timer = Timer::Stopped;
-    }
-
-    /// Bytes sent so far / total length of the transmission in progress (`0/0` when idle).
-    pub fn tx_progress(&self) -> (usize, usize) {
-        (self.tx_sent, self.tx_len)
-    }
-
-    /// Bytes received so far / total length of the reception in progress (`0/0` when idle).
-    pub fn rx_progress(&self) -> (usize, usize) {
-        (self.rx_received, self.rx_len)
-    }
-
-    /// Time the caller should wait before calling `packet_tx` again. Zero means the
-    /// caller is not requesting pacing
-    pub fn packet_tx_separation(&self) -> Duration {
-        if self.state == IsoTpState::Transmitting {
-            self.tx_st_min
-        } else {
-            Duration::from_ticks(0)
-        }
-    }
-
-    fn frame_cap(&self) -> usize {
-        self.config.tx_frame_size.map(|dlc| dlc.len()).unwrap_or(MAX_DATA_LEN)
-    }
-
-    fn finish_frame(&self, buf: &mut [u8; MAX_DATA_LEN], len: usize) -> CanFrame {
-        let mut final_len = len;
-        if let Some(target) = self.config.tx_frame_size
-            && final_len < target.len()
-        {
-            for b in &mut buf[final_len..target.len()] {
-                *b = self.config.padding_byte;
-            }
-            final_len = target.len();
-        }
-        let fd = final_len > 8;
-        CanFrame::new(PLACEHOLDER_ID, fd, fd, false, &buf[..final_len])
-    }
-
-    fn fail(&mut self, err: IsoTpError) -> Result<(), IsoTpError> {
-        if let Some(cb) = self.on_error {
-            cb(err);
-        }
-        Err(err)
-    }
-
-    fn queue_flow_control(&mut self, status: FlowStatus, block_size: u8, st_min: u8) {
-        let mut buf = [0u8; MAX_DATA_LEN];
-        let len = pci::encode_flow_control(&mut buf, status, block_size, st_min);
-        self.pending_control = Some(self.finish_frame(&mut buf, len));
-    }
-
-    fn queue_continue_to_send(&mut self) {
-        let block_size = self.config.rx_desired_block_size.unwrap_or(0);
-        let st_min = self.config.rx_desired_separation.map(pci::duration_to_st_min).unwrap_or(0);
-        self.rx_block_remaining = if block_size == 0 { None } else { Some(block_size) };
-        self.queue_flow_control(FlowStatus::ContinueToSend, block_size, st_min);
-    }
-
-    fn complete_rx(&mut self, len: usize) {
-        let message = IsoTpMessage::new(Direction::Rx, &self.rx_buf[..len]);
-        if let Some(cb) = self.on_message_received {
-            cb(message.as_bytes());
-        }
-        self.pending_rx = Some(message);
-        self.rx_len = 0;
-        self.rx_received = 0;
-        self.rx_block_remaining = None;
-        self.state = IsoTpState::Received;
-    }
-
-    fn finish_tx(&mut self) {
-        self.state = IsoTpState::Idle;
-        self.tx_len = 0;
-        self.tx_sent = 0;
-        self.tx_next_seq = 0;
-        self.tx_block_remaining = None;
-        self.tx_st_min = Duration::from_ticks(0);
-    }
-
-    fn on_single_frame(&mut self, payload: &[u8], len: usize) -> Result<(), IsoTpError> {
-        if self.pending_rx.is_some() {
-            return self.fail(IsoTpError::RxNotDrained);
-        }
-        if len > payload.len() {
-            return self.fail(IsoTpError::PciInvalid);
-        }
-        if len > RX_CAP {
-            return self.fail(IsoTpError::MessageTooLarge);
-        }
-
-        self.rx_buf[..len].copy_from_slice(&payload[..len]);
-        self.complete_rx(len);
-        Ok(())
-    }
-
-    fn on_first_frame(&mut self, payload: &[u8], total_len: usize) -> Result<(), IsoTpError> {
-        if self.pending_rx.is_some() {
-            return self.fail(IsoTpError::RxNotDrained);
-        }
-        if total_len > RX_CAP {
-            return self.fail(IsoTpError::MessageTooLarge);
-        }
-
-        let take = payload.len().min(total_len);
-        self.rx_buf[..take].copy_from_slice(&payload[..take]);
-        self.rx_received = take;
-        self.rx_len = total_len;
-        self.rx_next_seq = 1;
-        self.state = IsoTpState::Receiving;
-        self.timer = Timer::Arming;
-
-        self.queue_continue_to_send();
-
-        Ok(())
-    }
-
-    fn on_consecutive_frame(&mut self, payload: &[u8], seq: u8) -> Result<(), IsoTpError> {
-        if self.state != IsoTpState::Receiving {
-            return self.fail(IsoTpError::UnexpPdu);
-        }
-        if seq != self.rx_next_seq {
-            return self.fail(IsoTpError::WrongSn);
-        }
-
-        let remaining = self.rx_len - self.rx_received;
-        let take = payload.len().min(remaining);
-        self.rx_buf[self.rx_received..self.rx_received + take].copy_from_slice(&payload[..take]);
-        self.rx_received += take;
-        self.rx_next_seq = pci::next_seq(seq);
-
-        if self.rx_received >= self.rx_len {
-            let len = self.rx_len;
-            self.complete_rx(len);
-        } else {
-            self.timer = Timer::Arming;
-            if let Some(remaining_block) = self.rx_block_remaining.as_mut() {
-                *remaining_block -= 1;
-                if *remaining_block == 0 {
-                    self.queue_continue_to_send();
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    fn on_flow_control(&mut self, status: FlowStatus, block_size: u8, st_min: u8) -> Result<(), IsoTpError> {
-        if !matches!(self.state, IsoTpState::Transmitting | IsoTpState::AwaitingFlowControl) {
-            return self.fail(IsoTpError::UnexpPdu);
-        }
-
-        match status {
-            FlowStatus::ContinueToSend => {
-                self.tx_block_remaining = if block_size == 0 { None } else { Some(block_size as u16) };
-                self.tx_st_min = pci::st_min_to_duration(st_min);
-                self.state = IsoTpState::Transmitting;
-                Ok(())
-            }
-            FlowStatus::Wait => {
-                self.state = IsoTpState::AwaitingFlowControl;
-                self.timer = Timer::Arming;
-                Ok(())
-            }
-            FlowStatus::Overflow => {
-                self.reset();
-                self.fail(IsoTpError::BufferOvflw)
-            }
-        }
-    }
-
-    fn next_tx_frame(&mut self) -> CanFrame {
-        let frame_cap = self.frame_cap();
-        let mut buf = [0u8; MAX_DATA_LEN];
-
-        if self.tx_sent == 0 {
-            if let Ok(escaped) = pci::use_escaped_single(self.config.tx_pci_format, self.tx_len) {
-                let header_len = if escaped { 2 } else { 1 };
-                if self.tx_len + header_len <= frame_cap {
-                    let hdr = pci::encode_single_header(&mut buf, self.tx_len, escaped);
-                    buf[hdr..hdr + self.tx_len].copy_from_slice(&self.tx_buf[..self.tx_len]);
-                    let frame = self.finish_frame(&mut buf, hdr + self.tx_len);
-                    self.finish_tx();
-                    return frame;
-                }
-            }
-
-            let escaped = matches!(pci::use_escaped_first(self.config.tx_pci_format, self.tx_len), Ok(true));
-            let hdr = pci::encode_first_header(&mut buf, self.tx_len, escaped);
-            let take = (frame_cap - hdr).min(self.tx_len);
-            buf[hdr..hdr + take].copy_from_slice(&self.tx_buf[..take]);
-            self.tx_sent = take;
-            self.tx_next_seq = 1;
-            self.state = IsoTpState::AwaitingFlowControl;
-            self.timer = Timer::Arming;
-            return self.finish_frame(&mut buf, hdr + take);
-        }
-
-        let hdr = pci::encode_consecutive_header(&mut buf, self.tx_next_seq);
-        let remaining = self.tx_len - self.tx_sent;
-        let take = (frame_cap - hdr).min(remaining);
-        buf[hdr..hdr + take].copy_from_slice(&self.tx_buf[self.tx_sent..self.tx_sent + take]);
-        self.tx_sent += take;
-        self.tx_next_seq = pci::next_seq(self.tx_next_seq);
-
-        if let Some(remaining_block) = self.tx_block_remaining.as_mut() {
-            *remaining_block -= 1;
-            if *remaining_block == 0 {
-                self.state = IsoTpState::AwaitingFlowControl;
-                self.timer = Timer::Arming;
-            }
-        }
-
-        let frame = self.finish_frame(&mut buf, hdr + take);
-        if self.tx_sent >= self.tx_len {
-            self.finish_tx();
-        }
-        frame
+impl<const TX: usize, const RX: usize> BufferedIsoTpTransport<Bytes<TX>, Bytes<RX>> {
+    pub fn new(config: IsoTpConfig) -> Result<Self, IsoTpError> {
+        Self::with_buffers(config, Bytes::empty(), Bytes::empty())
     }
 }
-
-impl<const TX_CAP: usize, const RX_CAP: usize> Default for IsoTpTransport<TX_CAP, RX_CAP> {
+impl<const TX: usize, const RX: usize> Default for BufferedIsoTpTransport<Bytes<TX>, Bytes<RX>> {
     fn default() -> Self {
-        Self::new(IsoTpConfig::default())
+        Self::new(IsoTpConfig::default()).expect("valid default ISO-TP configuration")
     }
 }
 
-impl<const TX_CAP: usize, const RX_CAP: usize> Transport for IsoTpTransport<TX_CAP, RX_CAP> {
+impl<TX: MessageBuffer, RX: MessageBuffer> BufferedIsoTpTransport<TX, RX> {
+    /// Takes ownership of storage or mutable references to static messages. Clears
+    /// their initial lengths. The borrow lasts until release returns the buffers.
+    pub fn with_buffers(config: IsoTpConfig, mut tx: TX, mut rx: RX) -> Result<Self, IsoTpError> {
+        config.validate()?;
+        tx.clear();
+        rx.clear();
+        Ok(Self {
+            config,
+            tx,
+            rx,
+            state: IsoTpState::Idle,
+            tx_status: TxStatus::Idle,
+            tx_sent: 0,
+            tx_seq: 1,
+            tx_block: None,
+            tx_st_min: Duration::from_ticks(0),
+            tx_waits: 0,
+            next_tx_at: None,
+            rx_total: 0,
+            rx_seq: 1,
+            rx_block: None,
+            rx_dl: 0,
+            rx_ready: false,
+            rx_waiting_fc: false,
+            control: None,
+            prepared: None,
+            next_token: 0,
+            protocol_deadline: None,
+            error: None,
+            events: IsoTpEvents::default(),
+        })
+    }
+    pub fn config(&self) -> &IsoTpConfig {
+        &self.config
+    }
+    pub fn release(self) -> (TX, RX) {
+        (self.tx, self.rx)
+    }
+    pub fn take_events(&mut self) -> IsoTpEvents {
+        core::mem::take(&mut self.events)
+    }
+    pub fn tx_progress(&self) -> (usize, usize) {
+        (self.tx_sent, self.tx.len())
+    }
+    pub fn rx_progress(&self) -> (usize, usize) {
+        (self.rx.len(), self.rx_total)
+    }
+    pub fn rx_capacity(&self) -> usize {
+        self.rx.capacity()
+    }
+    pub fn packet_tx_separation(&self) -> Duration {
+        self.tx_st_min
+    }
+
+    fn busy(&self) -> bool {
+        matches!(self.tx_status, TxStatus::Pending)
+            || self.state == IsoTpState::Receiving
+            || self.prepared.is_some()
+            || self.control.is_some()
+    }
+    /// Encode directly into the transport's static TX message, then call start_tx.
+    pub fn tx_message_mut(&mut self) -> Result<&mut TX, IsoTpError> {
+        if self.busy() {
+            Err(IsoTpError::Busy)
+        } else {
+            Ok(&mut self.tx)
+        }
+    }
+    pub fn start_tx(&mut self) -> Result<(), IsoTpError> {
+        if self.busy() {
+            return Err(IsoTpError::Busy);
+        }
+        self.check_tx_len(self.tx.len())?;
+        // A new accepted transfer acknowledges the preceding TX failure. Keep
+        // unrelated RX errors observable through take_error.
+        if let TxStatus::Failed(error) = self.tx_status {
+            if self.error == Some(error) {
+                self.error = None;
+            }
+        }
+        self.tx_sent = 0;
+        self.tx_seq = 1;
+        self.tx_block = None;
+        self.tx_st_min = Duration::from_ticks(0);
+        self.tx_waits = 0;
+        self.next_tx_at = None;
+        self.protocol_deadline = None;
+        self.tx_status = TxStatus::Pending;
+        self.state = IsoTpState::Transmitting;
+        Ok(())
+    }
+    fn check_tx_len(&self, len: usize) -> Result<(), IsoTpError> {
+        if len == 0 {
+            return Err(IsoTpError::EmptyMessage);
+        }
+        if len > self.tx.capacity() || len > u32::MAX as usize {
+            return Err(IsoTpError::MessageTooLarge);
+        }
+        pci::use_escaped_first(self.config.tx_pci_format, len).map(|_| ())
+    }
+    /// Cancel live work. Tokens are never reused by reset, so late completions fail.
+    pub fn reset(&mut self) {
+        self.replace_work();
+        self.tx.clear();
+        self.rx.clear();
+    }
+    fn replace_work(&mut self) {
+        if matches!(self.tx_status, TxStatus::Pending) {
+            self.tx_status = TxStatus::Failed(IsoTpError::Replaced);
+            self.events.tx_aborted = true;
+        }
+        if self.rx_ready || self.state == IsoTpState::Receiving {
+            self.events.rx_replaced = true;
+        }
+        self.tx_sent = 0;
+        self.rx.clear();
+        self.rx_total = 0;
+        self.rx_ready = false;
+        self.rx_waiting_fc = false;
+        self.control = None;
+        self.prepared = None;
+        self.protocol_deadline = None;
+        self.next_tx_at = None;
+        self.state = IsoTpState::Idle;
+    }
+    fn record_error(&mut self, error: IsoTpError) {
+        if self.error.is_none() {
+            self.error = Some(error);
+        } else {
+            self.events.errors_lost = true;
+        }
+    }
+    fn abort(&mut self, error: IsoTpError) {
+        if matches!(self.tx_status, TxStatus::Pending) {
+            self.tx_status = TxStatus::Failed(error);
+            self.events.tx_aborted = true;
+        }
+        self.prepared = None;
+        self.control = None;
+        self.protocol_deadline = None;
+        self.next_tx_at = None;
+        self.rx_waiting_fc = false;
+        self.state = if self.rx_ready {
+            IsoTpState::Received
+        } else {
+            IsoTpState::Idle
+        };
+        self.record_error(error);
+    }
+    fn frame_cap(&self) -> usize {
+        self.config
+            .tx_frame_size
+            .map(|d| d.len())
+            .unwrap_or(match self.config.can_mode {
+                CanMode::Classic => 8,
+                CanMode::Fd { .. } => 64,
+            })
+    }
+    fn finish_frame(&self, buf: &mut [u8; MAX_DATA_LEN], len: usize) -> CanFrame {
+        let target = self.config.tx_frame_size.map(|d| d.len()).unwrap_or(len);
+        let final_len = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64]
+            .into_iter()
+            .find(|&size| size >= target)
+            .expect("validated CAN frame length");
+        buf[len..final_len].fill(self.config.padding_byte);
+        let (fd, brs) = match self.config.can_mode {
+            CanMode::Classic => (false, false),
+            CanMode::Fd { brs } => (true, brs),
+        };
+        CanFrame::new(self.config.tx_id, fd, brs, false, &buf[..final_len])
+            .expect("validated frame configuration")
+    }
+    fn queue_fc(&mut self, status: FlowStatus) {
+        self.control = Some(status);
+        self.rx_waiting_fc = true;
+        self.protocol_deadline = None;
+        self.rx_block = self.config.rx_desired_block_size.filter(|&n| n != 0);
+    }
+    fn complete_rx(&mut self) {
+        self.rx_ready = true;
+        self.state = IsoTpState::Received;
+        self.protocol_deadline = None;
+        self.rx_waiting_fc = false;
+    }
+    fn receive(&mut self, frame: CanFrame, now: Instant) -> Result<(), IsoTpError> {
+        frame.validate().map_err(|_| IsoTpError::PciInvalid)?;
+        if frame.rtr {
+            return Err(IsoTpError::PciInvalid);
+        }
+        let data = frame.data();
+        let parsed = pci::parse(data, self.config.rx_pci_format)?;
+        match parsed {
+            Pci::SingleFrame { header_len, len } => {
+                if len == 0
+                    || header_len + len > data.len()
+                    || (data.len() > 8) != (header_len == 2)
+                {
+                    return Err(IsoTpError::PciInvalid);
+                }
+                self.replace_work();
+                if len > self.rx.capacity() {
+                    self.events.rx_overflow = true;
+                    return Err(IsoTpError::MessageTooLarge);
+                }
+                self.rx
+                    .replace(&data[header_len..header_len + len])
+                    .map_err(|_| IsoTpError::MessageTooLarge)?;
+                self.rx_total = len;
+                self.complete_rx();
+            }
+            Pci::FirstFrame {
+                header_len,
+                total_len,
+            } => {
+                let sf_capacity = if data.len() > 8 { data.len() - 2 } else { 7 };
+                if data.len() < 8
+                    || total_len <= sf_capacity
+                    || header_len >= data.len()
+                    || (header_len == 6 && total_len < 4096)
+                {
+                    return Err(IsoTpError::PciInvalid);
+                }
+                self.replace_work();
+                if total_len > self.rx.capacity() {
+                    self.events.rx_overflow = true;
+                    self.queue_fc(FlowStatus::Overflow);
+                    return Err(IsoTpError::MessageTooLarge);
+                }
+                self.rx
+                    .replace(&data[header_len..])
+                    .map_err(|_| IsoTpError::MessageTooLarge)?;
+                self.rx_total = total_len;
+                self.rx_seq = 1;
+                self.rx_dl = data.len();
+                self.state = IsoTpState::Receiving;
+                self.queue_fc(FlowStatus::ContinueToSend);
+            }
+            Pci::ConsecutiveFrame { seq } => {
+                if self.state != IsoTpState::Receiving || self.rx_waiting_fc {
+                    return Err(IsoTpError::UnexpPdu);
+                }
+                if seq != self.rx_seq {
+                    self.abort(IsoTpError::WrongSn);
+                    return Err(IsoTpError::WrongSn);
+                }
+                let remaining = self.rx_total - self.rx.len();
+                if data.len() < 2
+                    || data.len() > self.rx_dl
+                    || (remaining > data.len() - 1 && data.len() != self.rx_dl)
+                {
+                    self.abort(IsoTpError::PciInvalid);
+                    return Err(IsoTpError::PciInvalid);
+                }
+                let count = remaining.min(data.len() - 1);
+                let start = self.rx.len();
+                self.rx.storage_mut()[start..start + count].copy_from_slice(&data[1..1 + count]);
+                self.rx
+                    .set_len(start + count)
+                    .map_err(|_| IsoTpError::MessageTooLarge)?;
+                self.rx_seq = pci::next_seq(seq);
+                if self.rx.len() == self.rx_total {
+                    self.complete_rx();
+                } else {
+                    self.protocol_deadline = Some(now + self.config.n_cr_timeout);
+                    if let Some(block) = self.rx_block.as_mut() {
+                        *block -= 1;
+                        if *block == 0 {
+                            self.queue_fc(FlowStatus::ContinueToSend);
+                        }
+                    }
+                }
+            }
+            Pci::FlowControl {
+                status,
+                block_size,
+                st_min,
+            } => {
+                if self.state != IsoTpState::AwaitingFlowControl {
+                    return Err(IsoTpError::UnexpPdu);
+                }
+                match status {
+                    FlowStatus::ContinueToSend => {
+                        self.tx_waits = 0;
+                        self.tx_block = (block_size != 0).then_some(block_size);
+                        self.tx_st_min = pci::st_min_to_duration(st_min);
+                        self.protocol_deadline = None;
+                        self.state = IsoTpState::Transmitting;
+                        // Conservatively pace the first CF after FC as well.
+                        self.next_tx_at = Some(now + self.tx_st_min);
+                    }
+                    FlowStatus::Wait => {
+                        if self.tx_waits >= self.config.wft_max {
+                            self.abort(IsoTpError::WftOvrn);
+                            return Err(IsoTpError::WftOvrn);
+                        }
+                        self.tx_waits += 1;
+                        self.protocol_deadline = Some(now + self.config.n_bs_timeout);
+                    }
+                    FlowStatus::Overflow => {
+                        self.abort(IsoTpError::BufferOvflw);
+                        return Err(IsoTpError::BufferOvflw);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+impl<TX: MessageBuffer, RX: MessageBuffer> Transport for BufferedIsoTpTransport<TX, RX> {
     type Packet = CanFrame;
-    type Message = IsoTpMessage<RX_CAP>;
     type Error = IsoTpError;
     type State = IsoTpState;
-
-    /// Ingest a CAN frame, must be filtered to only consist of messages bound for this ISO-TP channel
-    fn packet_rx(&mut self, packet: Self::Packet) -> Result<(), Self::Error> {
-        let data = packet.data();
-        let pci = match pci::parse(data, self.config.rx_pci_format) {
-            Ok(pci) => pci,
-            Err(err) => return self.fail(err),
-        };
-
-        let result = match pci {
-            Pci::SingleFrame { header_len, len } => self.on_single_frame(&data[header_len..], len),
-            Pci::FirstFrame { header_len, total_len } => self.on_first_frame(&data[header_len..], total_len),
-            Pci::ConsecutiveFrame { seq } => self.on_consecutive_frame(&data[1..], seq),
-            Pci::FlowControl { status, block_size, st_min } => self.on_flow_control(status, block_size, st_min),
-        };
-
-        if result.is_ok()
-            && let Some(cb) = self.on_activity
-        {
-            cb();
+    fn packet_rx(&mut self, packet: CanFrame, now: Instant) -> Result<(), IsoTpError> {
+        self.poll(now);
+        let result = self.receive(packet, now);
+        if let Err(error) = result {
+            if self.error != Some(error) {
+                self.record_error(error);
+            }
         }
         result
     }
-
-    /// Check for available frames to send
-    fn packet_tx(&mut self) -> Option<Self::Packet> {
-        let frame = if let Some(frame) = self.pending_control.take() {
-            Some(frame)
-        } else if self.state == IsoTpState::Transmitting {
-            Some(self.next_tx_frame())
+    fn packet_tx(&mut self, now: Instant) -> Option<PendingPacket<CanFrame>> {
+        self.poll(now);
+        if let Some(p) = self.prepared {
+            return Some(p.output);
+        }
+        let mut buf = [0; MAX_DATA_LEN];
+        let (kind, count, len) = if let Some(status) = self.control {
+            let len = pci::encode_flow_control(
+                &mut buf,
+                status,
+                self.config.rx_desired_block_size.unwrap_or(0),
+                self.config
+                    .rx_desired_separation
+                    .map(pci::duration_to_st_min)
+                    .unwrap_or(0),
+            );
+            (PacketKind::Control(status), 0, len)
         } else {
-            None
+            if self.state != IsoTpState::Transmitting || self.next_tx_at.is_some_and(|at| now < at)
+            {
+                return None;
+            }
+            let cap = self.frame_cap();
+            if self.tx_sent == 0 {
+                let escaped =
+                    self.config.tx_frame_size.is_some_and(|d| d.len() > 8) || self.tx.len() > 7;
+                let hdr = if escaped { 2 } else { 1 };
+                if self.tx.len() + hdr <= cap {
+                    pci::encode_single_header(&mut buf, self.tx.len(), escaped);
+                    buf[hdr..hdr + self.tx.len()].copy_from_slice(self.tx.as_bytes());
+                    (PacketKind::Single, self.tx.len(), hdr + self.tx.len())
+                } else {
+                    let escaped = self.tx.len() >= 4096;
+                    let hdr = pci::encode_first_header(&mut buf, self.tx.len(), escaped);
+                    let count = cap - hdr;
+                    buf[hdr..hdr + count].copy_from_slice(&self.tx.as_bytes()[..count]);
+                    (PacketKind::First, count, hdr + count)
+                }
+            } else {
+                let hdr = pci::encode_consecutive_header(&mut buf, self.tx_seq);
+                let count = (cap - hdr).min(self.tx.len() - self.tx_sent);
+                buf[hdr..hdr + count]
+                    .copy_from_slice(&self.tx.as_bytes()[self.tx_sent..self.tx_sent + count]);
+                (PacketKind::Consecutive, count, hdr + count)
+            }
         };
-
-        if frame.is_some()
-            && let Some(cb) = self.on_activity
-        {
-            cb();
-        }
-        frame
+        let output = PendingPacket {
+            token: TxToken(self.next_token),
+            packet: self.finish_frame(&mut buf, len),
+        };
+        self.next_token = self.next_token.wrapping_add(1);
+        self.prepared = Some(Prepared {
+            output,
+            kind,
+            count,
+            deadline: now + self.config.n_a_timeout,
+        });
+        Some(output)
     }
-
-    /// Write a message to the partner
-    fn write(&mut self, message: Self::Message) -> Result<(), Self::Error> {
-        let data = message.as_bytes();
-        if data.len() > TX_CAP || pci::use_escaped_first(self.config.tx_pci_format, data.len()).is_err() {
-            return self.fail(IsoTpError::MessageTooLarge);
+    fn packet_tx_done(&mut self, token: TxToken, now: Instant) -> Result<(), IsoTpError> {
+        self.poll(now);
+        let p = self
+            .prepared
+            .filter(|p| p.output.token == token)
+            .ok_or(IsoTpError::UnexpectedCompletion)?;
+        self.prepared = None;
+        match p.kind {
+            PacketKind::Control(status) => {
+                self.control = None;
+                self.rx_waiting_fc = false;
+                if matches!(status, FlowStatus::ContinueToSend) {
+                    self.protocol_deadline = Some(now + self.config.n_cr_timeout);
+                }
+            }
+            PacketKind::First => {
+                self.tx_sent += p.count;
+                self.state = IsoTpState::AwaitingFlowControl;
+                self.protocol_deadline = Some(now + self.config.n_bs_timeout);
+            }
+            PacketKind::Single | PacketKind::Consecutive => {
+                self.tx_sent += p.count;
+                if self.tx_sent == self.tx.len() {
+                    self.tx_status = TxStatus::Complete(now);
+                    self.state = if self.rx_ready {
+                        IsoTpState::Received
+                    } else {
+                        IsoTpState::Idle
+                    };
+                    self.next_tx_at = None;
+                    self.protocol_deadline = None;
+                } else {
+                    self.tx_seq = pci::next_seq(self.tx_seq);
+                    self.next_tx_at = Some(now + self.tx_st_min);
+                    if let Some(block) = self.tx_block.as_mut() {
+                        *block -= 1;
+                        if *block == 0 {
+                            self.state = IsoTpState::AwaitingFlowControl;
+                            self.next_tx_at = None;
+                            self.protocol_deadline = Some(now + self.config.n_bs_timeout);
+                        }
+                    }
+                }
+            }
         }
-
-        self.tx_buf[..data.len()].copy_from_slice(data);
-        self.tx_len = data.len();
-        self.tx_sent = 0;
-        self.tx_next_seq = 0;
-        self.tx_block_remaining = None;
-        self.state = IsoTpState::Transmitting;
-
         Ok(())
     }
-
-    /// Read a message from the partner
-    fn read(&mut self) -> Option<Self::Message> {
-        let message = self.pending_rx.take();
-        if message.is_some() && self.state == IsoTpState::Received {
+    fn packet_tx_failed(&mut self, token: TxToken, error: IsoTpError) -> Result<(), IsoTpError> {
+        if !self.prepared.is_some_and(|p| p.output.token == token) {
+            return Err(IsoTpError::UnexpectedCompletion);
+        }
+        self.abort(error);
+        Ok(())
+    }
+    fn write(&mut self, payload: &[u8]) -> Result<(), IsoTpError> {
+        if self.busy() {
+            return Err(IsoTpError::Busy);
+        }
+        self.check_tx_len(payload.len())?;
+        self.tx
+            .replace(payload)
+            .map_err(|_| IsoTpError::MessageTooLarge)?;
+        self.start_tx()
+    }
+    fn tx_capacity(&self) -> usize {
+        self.tx.capacity()
+    }
+    fn tx_status(&self) -> TxStatus<IsoTpError> {
+        self.tx_status
+    }
+    fn received(&self) -> Option<&[u8]> {
+        self.rx_ready.then(|| self.rx.as_bytes())
+    }
+    fn release_received(&mut self) {
+        self.rx_ready = false;
+        if self.state == IsoTpState::Received {
             self.state = IsoTpState::Idle;
         }
-        message
     }
-
-    /// Check the current state
-    fn poll(&mut self, now: Instant) -> Self::State {
-        let timeout = match self.state {
-            IsoTpState::AwaitingFlowControl => Some((self.config.n_bs_timeout, IsoTpError::TimeoutBs)),
-            IsoTpState::Receiving => Some((self.config.n_cr_timeout, IsoTpError::TimeoutCr)),
-            _ => None,
-        };
-
-        match (timeout, self.timer) {
-            (None, _) => self.timer = Timer::Stopped,
-            (Some((duration, _)), Timer::Stopped | Timer::Arming) => self.timer = Timer::Running(now + duration),
-            (Some((_, err)), Timer::Running(deadline)) if now >= deadline => {
-                if err == IsoTpError::TimeoutBs {
-                    self.finish_tx();
-                } else {
-                    self.rx_len = 0;
-                    self.rx_received = 0;
-                    self.rx_next_seq = 0;
-                    self.rx_block_remaining = None;
-                    self.state = IsoTpState::Idle;
-                }
-                self.timer = Timer::Stopped;
-                let _ = self.fail(err);
-            }
-            _ => {}
+    fn take_error(&mut self) -> Option<IsoTpError> {
+        self.error.take()
+    }
+    fn poll(&mut self, now: Instant) -> IsoTpState {
+        if self.prepared.is_some_and(|p| now >= p.deadline) {
+            self.abort(IsoTpError::TimeoutA);
+        } else if self.protocol_deadline.is_some_and(|at| now >= at) {
+            let error = if self.state == IsoTpState::AwaitingFlowControl {
+                IsoTpError::TimeoutBs
+            } else {
+                IsoTpError::TimeoutCr
+            };
+            self.abort(error);
         }
-
         self.state
+    }
+    fn next_deadline(&self) -> Option<Instant> {
+        [
+            self.prepared.map(|p| p.deadline),
+            self.protocol_deadline,
+            if self.prepared.is_none() {
+                self.next_tx_at
+            } else {
+                None
+            },
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 }

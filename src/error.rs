@@ -1,6 +1,14 @@
 /// `N_Result` from spec
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsoTpError {
+    InvalidConfig,
+    Busy,
+    EmptyMessage,
+    /// A new SF/FF superseded the active transmission.
+    Replaced,
+    /// Completion for a cancelled, already completed, or unknown packet.
+    UnexpectedCompletion,
+    LinkFailure,
     /// `N_TIMEOUT_A`: N_As/N_Ar elapsed — the data link didn't confirm a frame in time.
     TimeoutA,
 
@@ -36,8 +44,4 @@ pub enum IsoTpError {
     /// A frame's PCI used an encoding `rx_pci_format` doesn't accept — e.g. an FD-escaped header
     /// while configured `Classic`.
     PciFormatNotConfigured,
-
-    /// A Single Frame or First Frame arrived while the previously completed message was still
-    /// sitting unread
-    RxNotDrained,
 }

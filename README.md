@@ -1,2 +1,3 @@
 # commkit-iso-15765-2
-ISO-TP transport layer protocol for CAN-based diagnostics and multi-frame communication
+
+Allocation-free ISO-TP over CAN for one logical connection.

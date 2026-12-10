@@ -3,9 +3,6 @@ use commkit::Duration;
 use crate::config::PciFormat;
 use crate::error::IsoTpError;
 
-/// Size at which a single-frame message must be sent using FD PCI
-const SF_FD_THRESHOLD: usize = 8;
-
 /// Size at which a multi-frame message must be sent using FD PCI
 const FF_FD_THRESHOLD: usize = 4096;
 
@@ -18,10 +15,22 @@ pub enum FlowStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pci {
-    SingleFrame { header_len: usize, len: usize },
-    FirstFrame { header_len: usize, total_len: usize },
-    ConsecutiveFrame { seq: u8 },
-    FlowControl { status: FlowStatus, block_size: u8, st_min: u8 },
+    SingleFrame {
+        header_len: usize,
+        len: usize,
+    },
+    FirstFrame {
+        header_len: usize,
+        total_len: usize,
+    },
+    ConsecutiveFrame {
+        seq: u8,
+    },
+    FlowControl {
+        status: FlowStatus,
+        block_size: u8,
+        st_min: u8,
+    },
 }
 
 /// Parses the N_PCI of an ISO-TP frame, validating the encoding against `rx_format`.
@@ -37,10 +46,10 @@ pub fn parse(data: &[u8], rx_format: PciFormat) -> Result<Pci, IsoTpError> {
                 let len = *data.get(1).ok_or(IsoTpError::PciInvalid)? as usize;
                 Ok(Pci::SingleFrame { header_len: 2, len })
             } else {
-                if rx_format == PciFormat::Fd {
-                    return Err(IsoTpError::PciFormatNotConfigured);
-                }
-                Ok(Pci::SingleFrame { header_len: 1, len: nibble_len })
+                Ok(Pci::SingleFrame {
+                    header_len: 1,
+                    len: nibble_len,
+                })
             }
         }
         0x1 => {
@@ -58,12 +67,15 @@ pub fn parse(data: &[u8], rx_format: PciFormat) -> Result<Pci, IsoTpError> {
                     | ((data[3] as usize) << 16)
                     | ((data[4] as usize) << 8)
                     | data[5] as usize;
-                Ok(Pci::FirstFrame { header_len: 6, total_len })
+                Ok(Pci::FirstFrame {
+                    header_len: 6,
+                    total_len,
+                })
             } else {
-                if rx_format == PciFormat::Fd {
-                    return Err(IsoTpError::PciFormatNotConfigured);
-                }
-                Ok(Pci::FirstFrame { header_len: 2, total_len: classic_len })
+                Ok(Pci::FirstFrame {
+                    header_len: 2,
+                    total_len: classic_len,
+                })
             }
         }
         0x2 => Ok(Pci::ConsecutiveFrame { seq: first & 0x0F }),
@@ -76,20 +88,13 @@ pub fn parse(data: &[u8], rx_format: PciFormat) -> Result<Pci, IsoTpError> {
             };
             let block_size = *data.get(1).ok_or(IsoTpError::PciInvalid)?;
             let st_min = *data.get(2).ok_or(IsoTpError::PciInvalid)?;
-            Ok(Pci::FlowControl { status, block_size, st_min })
+            Ok(Pci::FlowControl {
+                status,
+                block_size,
+                st_min,
+            })
         }
         _ => Err(IsoTpError::PciInvalid),
-    }
-}
-
-/// Whether a Single Frame of `len` bytes should use the escaped (FD) header, per `format`.
-/// `Err` means `format` can't represent `len` as a single frame at all (falls back to First Frame).
-pub fn use_escaped_single(format: PciFormat, len: usize) -> Result<bool, IsoTpError> {
-    match format {
-        PciFormat::Classic if len >= SF_FD_THRESHOLD => Err(IsoTpError::MessageTooLarge),
-        PciFormat::Classic => Ok(false),
-        PciFormat::Fd => Ok(true),
-        PciFormat::Auto => Ok(len >= SF_FD_THRESHOLD),
     }
 }
 
@@ -99,7 +104,7 @@ pub fn use_escaped_first(format: PciFormat, total_len: usize) -> Result<bool, Is
     match format {
         PciFormat::Classic if total_len >= FF_FD_THRESHOLD => Err(IsoTpError::MessageTooLarge),
         PciFormat::Classic => Ok(false),
-        PciFormat::Fd => Ok(true),
+        PciFormat::Fd => Ok(total_len >= FF_FD_THRESHOLD),
         PciFormat::Auto => Ok(total_len >= FF_FD_THRESHOLD),
     }
 }
@@ -136,7 +141,12 @@ pub fn encode_consecutive_header(buf: &mut [u8], seq: u8) -> usize {
     1
 }
 
-pub fn encode_flow_control(buf: &mut [u8], status: FlowStatus, block_size: u8, st_min: u8) -> usize {
+pub fn encode_flow_control(
+    buf: &mut [u8],
+    status: FlowStatus,
+    block_size: u8,
+    st_min: u8,
+) -> usize {
     let status_bits = match status {
         FlowStatus::ContinueToSend => 0x0,
         FlowStatus::Wait => 0x1,
