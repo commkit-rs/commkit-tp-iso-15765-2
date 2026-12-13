@@ -120,11 +120,10 @@ impl IsoTpConfig {
         {
             return Err(IsoTpError::InvalidConfig);
         }
-        match self.tx_id {
-            CanId::Standard(id) if id > 0x7ff => Err(IsoTpError::InvalidConfig),
-            CanId::Extended(id) if id > 0x1fff_ffff => Err(IsoTpError::InvalidConfig),
-            _ => Ok(()),
+        if !self.tx_id.is_valid() {
+            return Err(IsoTpError::InvalidConfig);
         }
+        Ok(())
     }
 }
 

@@ -129,7 +129,11 @@ impl<TX: MessageBuffer, RX: MessageBuffer> BufferedIsoTpTransport<TX, RX> {
         self.tx_st_min
     }
 
-    fn busy(&self) -> bool {
+    pub(crate) fn prepared_token(&self) -> Option<TxToken> {
+        self.prepared.map(|p| p.output.token)
+    }
+
+    pub(crate) fn busy(&self) -> bool {
         matches!(self.tx_status, TxStatus::Pending)
             || self.state == IsoTpState::Receiving
             || self.prepared.is_some()
@@ -207,7 +211,7 @@ impl<TX: MessageBuffer, RX: MessageBuffer> BufferedIsoTpTransport<TX, RX> {
             self.events.errors_lost = true;
         }
     }
-    fn abort(&mut self, error: IsoTpError) {
+    pub(crate) fn abort(&mut self, error: IsoTpError) {
         if matches!(self.tx_status, TxStatus::Pending) {
             self.tx_status = TxStatus::Failed(error);
             self.events.tx_aborted = true;

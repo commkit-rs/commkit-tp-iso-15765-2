@@ -1,3 +1,3 @@
 # commkit-tp-iso-15765-2
 
-Allocation-free ISO-TP over CAN for one logical connection.
+This crate implements ISO-TP over Classic CAN and CAN FD for [commkit](https://github.com/commkit-rs/commkit). `IsoTpChannel` splits outgoing messages across CAN frames, reassembles incoming frames, and handles flow control between the two endpoints.
