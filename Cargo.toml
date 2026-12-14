@@ -1,9 +1,9 @@
 [package]
 name = "commkit-tp-iso-15765-2"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
-description = "ISO-TP transport layer protocol for CAN-based multi-frame communication"
+description = "ISO-TP transport protocol for commkit CAN-based multi-frame communication"
 repository = "https://github.com/commkit-rs/commkit-tp-iso-15765-2"
 readme = "README.md"
 authors = ["Nick Daria <contact@nickdaria.com>"]
