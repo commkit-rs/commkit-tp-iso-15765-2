@@ -4,21 +4,21 @@ version = 4
 
 [[package]]
 name = "commkit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fugit",
 ]
 
 [[package]]
 name = "commkit-link-can"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "commkit",
 ]
 
 [[package]]
 name = "commkit-tp-iso-15765-2"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "commkit",
  "commkit-link-can",

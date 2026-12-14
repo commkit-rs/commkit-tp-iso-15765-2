@@ -11,5 +11,5 @@ categories = ["embedded", "no-std", "network-programming"]
 keywords = ["iso-tp", "can", "automotive", "uds", "embedded"]
 
 [dependencies]
-commkit = { path = "../commkit", version = "0.1.0" }
-commkit-link-can = { path = "../commkit-link-can", version = "0.1.0" }
+commkit = { path = "../commkit", version = "0.2.0" }
+commkit-link-can = { path = "../commkit-link-can", version = "0.2.0" }
