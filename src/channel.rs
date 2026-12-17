@@ -61,7 +61,9 @@ impl<L: TrackedCan, TX: MessageBuffer, RX: MessageBuffer> IsoTpChannel<L, TX, RX
         self.cancel_stale();
         if let Some(token) = self.pending {
             match self.link.poll_tx() {
-                Ok(false) => {}
+                // The dedicated link queues RX while tracking the send. A reply or
+                // CTS may already be queued before completion becomes observable.
+                Ok(false) => return,
                 Ok(true) => {
                     self.pending = None;
                     let _ = self.transport.packet_tx_done(token, now);
@@ -96,11 +98,7 @@ impl<L: TrackedCan, TX: MessageBuffer, RX: MessageBuffer> IsoTpChannel<L, TX, RX
             }
         }
 
-        // A new SF/FF may have replaced a pending data or flow-control frame.
-        self.cancel_stale();
-        if self.pending.is_none()
-            && let Some(output) = self.transport.packet_tx(now)
-        {
+        if let Some(output) = self.transport.packet_tx(now) {
             match self.link.send_tracked(&output.packet) {
                 Ok(()) => self.pending = Some(output.token),
                 Err(CanError::TxBusy) => {}
@@ -126,12 +124,7 @@ impl<L: TrackedCan, TX: MessageBuffer, RX: MessageBuffer> MessageChannel
     }
 
     fn poll_receive(&mut self, buffer: &mut [u8]) -> Result<Option<Received<()>>, Self::Error> {
-        let mut channel = TransportChannel::new(&mut self.transport);
-        let result = channel.poll_receive(buffer);
-        if matches!(result, Err(TransportChannelError::MessageTooLong)) {
-            channel.discard_received();
-        }
-        result
+        TransportChannel::new(&mut self.transport).poll_receive_or_discard(buffer)
     }
 
     fn send(&mut self, _: &(), bytes: &[u8]) -> Result<(), Self::Error> {

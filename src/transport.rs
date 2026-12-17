@@ -154,10 +154,10 @@ impl<TX: MessageBuffer, RX: MessageBuffer> BufferedIsoTpTransport<TX, RX> {
         self.check_tx_len(self.tx.len())?;
         // A new accepted transfer acknowledges the preceding TX failure. Keep
         // unrelated RX errors observable through take_error.
-        if let TxStatus::Failed(error) = self.tx_status {
-            if self.error == Some(error) {
-                self.error = None;
-            }
+        if let TxStatus::Failed(error) = self.tx_status
+            && self.error == Some(error)
+        {
+            self.error = None;
         }
         self.tx_sent = 0;
         self.tx_seq = 1;
@@ -239,10 +239,9 @@ impl<TX: MessageBuffer, RX: MessageBuffer> BufferedIsoTpTransport<TX, RX> {
     }
     fn finish_frame(&self, buf: &mut [u8; MAX_DATA_LEN], len: usize) -> CanFrame {
         let target = self.config.tx_frame_size.map(|d| d.len()).unwrap_or(len);
-        let final_len = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64]
-            .into_iter()
-            .find(|&size| size >= target)
-            .expect("validated CAN frame length");
+        let final_len = commkit_link_can::Dlc::round_up(target)
+            .expect("validated CAN frame length")
+            .len();
         buf[len..final_len].fill(self.config.padding_byte);
         let (fd, brs) = match self.config.can_mode {
             CanMode::Classic => (false, false),
@@ -395,7 +394,9 @@ impl<TX: MessageBuffer, RX: MessageBuffer> Transport for BufferedIsoTpTransport<
         self.poll(now);
         let result = self.receive(packet, now);
         if let Err(error) = result {
-            if self.error != Some(error) {
+            if error == IsoTpError::InvalidFs && self.state == IsoTpState::AwaitingFlowControl {
+                self.abort(error);
+            } else if self.error != Some(error) {
                 self.record_error(error);
             }
         }

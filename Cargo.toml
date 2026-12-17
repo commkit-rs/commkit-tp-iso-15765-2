@@ -1,6 +1,6 @@
 [package]
 name = "commkit-tp-iso-15765-2"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "ISO-TP transport protocol for commkit CAN-based multi-frame communication"
@@ -11,5 +11,5 @@ categories = ["embedded", "no-std", "network-programming"]
 keywords = ["iso-tp", "can", "automotive", "uds", "embedded"]
 
 [dependencies]
-commkit = { path = "../commkit", version = "0.2.0" }
-commkit-link-can = { path = "../commkit-link-can", version = "0.2.0" }
+commkit = { path = "../commkit", version = "0.3.0" }
+commkit-link-can = { path = "../commkit-link-can", version = "0.3.0" }
